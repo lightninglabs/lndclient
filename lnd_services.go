@@ -372,7 +372,8 @@ func NewLndServices(cfg *LndServicesConfig) (*GrpcLndServices, error) {
 	}
 
 	nodeAlias, nodeKey, version, err := checkLndCompatibility(
-		conn, readonlyMac, info, cfg.Network, cfg.CheckVersion, timeout,
+		cfg.CallerCtx, conn, readonlyMac, info, cfg.Network,
+		cfg.CheckVersion, timeout,
 	)
 	if err != nil {
 		cleanupConn()
@@ -849,10 +850,16 @@ func isChainNotifierStartingErr(err error) bool {
 // checkLndCompatibility makes sure the connected lnd instance is running on the
 // correct network, has the version RPC implemented, is the correct minimal
 // version and supports all required build tags/subservers.
-func checkLndCompatibility(conn grpc.ClientConnInterface,
+func checkLndCompatibility(ctx context.Context, conn grpc.ClientConnInterface,
 	readonlyMac serializedMacaroon, info *Info, network Network,
 	minVersion *verrpc.Version, timeout time.Duration) (string,
 	[33]byte, *verrpc.Version, error) {
+
+	// CallerCtx is optional, but GetVersion needs a non-nil context to
+	// attach the macaroon to.
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	// onErr is a closure that simplifies returning multiple values in the
 	// error case.
@@ -881,7 +888,9 @@ func checkLndCompatibility(conn grpc.ClientConnInterface,
 	versionerClient := newVersionerClient(conn, readonlyMac, timeout)
 
 	// Now let's also check the version of the connected lnd node.
-	version, err := checkVersionCompatibility(versionerClient, minVersion)
+	version, err := checkVersionCompatibility(
+		ctx, versionerClient, minVersion,
+	)
 	if err != nil {
 		return onErr(err)
 	}
@@ -897,11 +906,11 @@ func checkLndCompatibility(conn grpc.ClientConnInterface,
 // NOTE: This check will **never** return a non-nil error for a version of
 // lnd < 0.10.0 because any version previous to 0.10.0 doesn't have the version
 // endpoint implemented!
-func checkVersionCompatibility(client VersionerClient,
+func checkVersionCompatibility(ctx context.Context, client VersionerClient,
 	expected *verrpc.Version) (*verrpc.Version, error) {
 
 	// First, test that the version RPC is even implemented.
-	version, err := client.GetVersion(context.Background())
+	version, err := client.GetVersion(ctx)
 	if err != nil {
 		// The version service has only been added in lnd v0.10.0. If
 		// we get an unimplemented error, it means the lnd version is
