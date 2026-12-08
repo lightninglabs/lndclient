@@ -41,11 +41,13 @@ func TestCheckVersionCompatibility(t *testing.T) {
 	unimplemented := &mockVersioner{
 		err: status.Error(codes.Unimplemented, "missing"),
 	}
-	_, err := checkVersionCompatibility(unimplemented, &verrpc.Version{
-		AppMajor: 0,
-		AppMinor: 10,
-		AppPatch: 0,
-	})
+	_, err := checkVersionCompatibility(
+		t.Context(), unimplemented, &verrpc.Version{
+			AppMajor: 0,
+			AppMinor: 10,
+			AppPatch: 0,
+		},
+	)
 	if err != ErrVersionCheckNotImplemented {
 		t.Fatalf("unexpected error. got '%v' wanted '%v'", err,
 			ErrVersionCheckNotImplemented)
@@ -59,11 +61,13 @@ func TestCheckVersionCompatibility(t *testing.T) {
 			AppPatch: 0,
 		},
 	}
-	_, err = checkVersionCompatibility(oldVersion, &verrpc.Version{
-		AppMajor: 0,
-		AppMinor: 11,
-		AppPatch: 0,
-	})
+	_, err = checkVersionCompatibility(
+		t.Context(), oldVersion, &verrpc.Version{
+			AppMajor: 0,
+			AppMinor: 11,
+			AppPatch: 0,
+		},
+	)
 	if err != ErrVersionIncompatible {
 		t.Fatalf("unexpected error. got '%v' wanted '%v'", err,
 			ErrVersionIncompatible)
@@ -79,12 +83,14 @@ func TestCheckVersionCompatibility(t *testing.T) {
 			BuildTags: []string{"dev", "lntest", "btcd", "signrpc"},
 		},
 	}
-	_, err = checkVersionCompatibility(buildTagsMissing, &verrpc.Version{
-		AppMajor:  0,
-		AppMinor:  10,
-		AppPatch:  0,
-		BuildTags: []string{"signrpc", "walletrpc"},
-	})
+	_, err = checkVersionCompatibility(
+		t.Context(), buildTagsMissing, &verrpc.Version{
+			AppMajor:  0,
+			AppMinor:  10,
+			AppPatch:  0,
+			BuildTags: []string{"signrpc", "walletrpc"},
+		},
+	)
 	if err != ErrBuildTagsMissing {
 		t.Fatalf("unexpected error. got '%v' wanted '%v'", err,
 			ErrVersionIncompatible)
