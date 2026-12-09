@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	invpkg "github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -463,6 +464,266 @@ func TestLightningClientAddInvoice(t *testing.T) {
 				t, test.expect.addInvoiceArgs,
 				test.client.addInvoiceArgs,
 			)
+		})
+	}
+}
+
+// TestUnmarshalInvoice checks that invoices are decoded in every state that
+// lnd reports, including pending settlement, and that unknown invoice states
+// are rejected.
+func TestUnmarshalInvoice(t *testing.T) {
+	t.Parallel()
+
+	const (
+		accepted      = lnrpc.InvoiceHTLCState_ACCEPTED
+		settled       = lnrpc.InvoiceHTLCState_SETTLED
+		canceled      = lnrpc.InvoiceHTLCState_CANCELED
+		pendingSettle = lnrpc.InvoiceHTLCState_PENDING_SETTLE
+		failed        = lnrpc.InvoiceHTLCState_FAILED
+	)
+
+	var preimage lntypes.Preimage
+	copy(preimage[:], "invoice preimage")
+	hash := preimage.Hash()
+
+	creationDate := time.Unix(1_700_000_000, 0)
+	settleDate := time.Unix(1_700_000_600, 0)
+	acceptTime := time.Unix(1_700_000_100, 0)
+	resolveTime := time.Unix(1_700_000_200, 0)
+	chanID := lnwire.NewShortChanIDFromInt(123)
+
+	// rpcHtlc creates an rpc htlc with the given amount and state.
+	rpcHtlc := func(amt uint64,
+		state lnrpc.InvoiceHTLCState) *lnrpc.InvoiceHTLC {
+
+		return &lnrpc.InvoiceHTLC{
+			ChanId:      chanID.ToUint64(),
+			AmtMsat:     amt,
+			AcceptTime:  acceptTime.Unix(),
+			ResolveTime: resolveTime.Unix(),
+			State:       state,
+		}
+	}
+
+	// htlc creates the htlc that rpcHtlc is expected to be decoded to.
+	htlc := func(amt lnwire.MilliSatoshi,
+		state lnrpc.InvoiceHTLCState) InvoiceHtlc {
+
+		return InvoiceHtlc{
+			ChannelID:   chanID,
+			Amount:      amt,
+			AcceptTime:  acceptTime,
+			ResolveTime: resolveTime,
+			State:       state,
+		}
+	}
+
+	// rpcInvoice creates an rpc invoice that has its preimage set, as lnd
+	// reports it for an ordinary invoice that it created itself. Like
+	// lnd, it counts every htlc that did not fail as paid, including the
+	// ones that are not final yet.
+	rpcInvoice := func(state lnrpc.Invoice_InvoiceState, released bool,
+		htlcs ...*lnrpc.InvoiceHTLC) *lnrpc.Invoice {
+
+		var paid int64
+		for _, h := range htlcs {
+			if h.State != canceled && h.State != failed {
+				paid += int64(h.AmtMsat)
+			}
+		}
+
+		return &lnrpc.Invoice{
+			Memo:             "memo",
+			RPreimage:        preimage[:],
+			RHash:            hash[:],
+			ValueMsat:        3000,
+			CreationDate:     creationDate.Unix(),
+			SettleDate:       settleDate.Unix(),
+			AmtPaidMsat:      paid,
+			State:            state,
+			Htlcs:            htlcs,
+			AddIndex:         7,
+			SettleIndex:      9,
+			PreimageReleased: released,
+		}
+	}
+
+	// invoice creates the invoice that rpcInvoice is expected to be
+	// decoded to.
+	invoice := func(state invpkg.ContractState, released bool,
+		preimage *lntypes.Preimage, htlcs ...InvoiceHtlc) *Invoice {
+
+		var paid lnwire.MilliSatoshi
+		for _, h := range htlcs {
+			if h.State != canceled && h.State != failed {
+				paid += h.Amount
+			}
+		}
+
+		return &Invoice{
+			Preimage:         preimage,
+			Hash:             hash,
+			Memo:             "memo",
+			Amount:           3000,
+			AmountPaid:       paid,
+			CreationDate:     creationDate,
+			SettleDate:       settleDate,
+			State:            state,
+			PreimageReleased: released,
+			Htlcs:            append([]InvoiceHtlc{}, htlcs...),
+			AddIndex:         7,
+			SettleIndex:      9,
+		}
+	}
+
+	// AMP invoices do not have an invoice level preimage.
+	ampResp := rpcInvoice(
+		lnrpc.Invoice_SETTLED, false, rpcHtlc(3000, settled),
+	)
+	ampResp.RPreimage = nil
+	ampResp.IsAmp = true
+
+	invalidPreimageResp := rpcInvoice(lnrpc.Invoice_SETTLED, true)
+	invalidPreimageResp.RPreimage = []byte{1, 2, 3}
+
+	tests := []struct {
+		name    string
+		resp    *lnrpc.Invoice
+		want    *Invoice
+		wantErr string
+	}{
+		{
+			name: "open",
+			resp: rpcInvoice(lnrpc.Invoice_OPEN, false),
+			want: invoice(invpkg.ContractOpen, false, nil),
+		},
+		{
+			name: "accepted",
+			resp: rpcInvoice(
+				lnrpc.Invoice_ACCEPTED, false,
+				rpcHtlc(1000, accepted),
+				rpcHtlc(2000, accepted),
+			),
+			want: invoice(
+				invpkg.ContractAccepted, false, nil,
+				htlc(1000, accepted), htlc(2000, accepted),
+			),
+		},
+		{
+			name: "pending settle",
+			resp: rpcInvoice(
+				lnrpc.Invoice_PENDING_SETTLE, true,
+				rpcHtlc(1000, settled),
+				rpcHtlc(2000, pendingSettle),
+			),
+			want: invoice(
+				invpkg.ContractPendingSettle, true, nil,
+				htlc(1000, settled), htlc(2000, pendingSettle),
+			),
+		},
+		{
+			name: "settled",
+			resp: rpcInvoice(
+				lnrpc.Invoice_SETTLED, true,
+				rpcHtlc(1000, settled), rpcHtlc(2000, settled),
+			),
+			want: invoice(
+				invpkg.ContractSettled, true, &preimage,
+				htlc(1000, settled), htlc(2000, settled),
+			),
+		},
+		{
+			name: "settled with pending duplicate htlc",
+			resp: rpcInvoice(
+				lnrpc.Invoice_SETTLED, true,
+				rpcHtlc(3000, settled),
+				rpcHtlc(3000, pendingSettle),
+			),
+			want: invoice(
+				invpkg.ContractSettled, true, &preimage,
+				htlc(3000, settled), htlc(3000, pendingSettle),
+			),
+		},
+		{
+			// lnd versions without pending settlement support do
+			// not report preimage_released.
+			name: "settled without preimage released",
+			resp: rpcInvoice(
+				lnrpc.Invoice_SETTLED, false,
+				rpcHtlc(3000, settled),
+			),
+			want: invoice(
+				invpkg.ContractSettled, false, &preimage,
+				htlc(3000, settled),
+			),
+		},
+		{
+			name: "settled amp",
+			resp: ampResp,
+			want: invoice(
+				invpkg.ContractSettled, false, nil,
+				htlc(3000, settled),
+			),
+		},
+		{
+			name: "canceled before preimage release",
+			resp: rpcInvoice(
+				lnrpc.Invoice_CANCELED, false,
+				rpcHtlc(3000, canceled),
+			),
+			want: invoice(
+				invpkg.ContractCanceled, false, nil,
+				htlc(3000, canceled),
+			),
+		},
+		{
+			name: "canceled after preimage release",
+			resp: rpcInvoice(
+				lnrpc.Invoice_CANCELED, true,
+				rpcHtlc(1000, settled), rpcHtlc(2000, failed),
+			),
+			want: invoice(
+				invpkg.ContractCanceled, true, nil,
+				htlc(1000, settled), htlc(2000, failed),
+			),
+		},
+		{
+			name: "unknown htlc state is passed through",
+			resp: rpcInvoice(
+				lnrpc.Invoice_ACCEPTED, false,
+				rpcHtlc(3000, 100),
+			),
+			want: invoice(
+				invpkg.ContractAccepted, false, nil,
+				htlc(3000, 100),
+			),
+		},
+		{
+			name:    "unknown invoice state",
+			resp:    rpcInvoice(100, false),
+			wantErr: "unknown invoice state: 100",
+		},
+		{
+			name:    "settled with invalid preimage",
+			resp:    invalidPreimageResp,
+			wantErr: "invalid preimage length",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := unmarshalInvoice(test.resp)
+			if test.wantErr != "" {
+				require.ErrorContains(t, err, test.wantErr)
+				require.Nil(t, got)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, test.want, got)
 		})
 	}
 }

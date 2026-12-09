@@ -1635,8 +1635,9 @@ type WalletBalance struct {
 
 // Invoice represents an invoice in lnd.
 type Invoice struct {
-	// Preimage is the invoice's preimage, which is set if the invoice
-	// is settled.
+	// Preimage is the invoice's preimage, which is set if an ordinary
+	// (non-AMP) invoice is settled. It is not set for AMP invoices or in
+	// any other state, including invpkg.ContractPendingSettle.
 	Preimage *lntypes.Preimage
 
 	// Hash is the invoice hash.
@@ -1651,8 +1652,12 @@ type Invoice struct {
 	// Amount is the amount of the invoice in millisatoshis.
 	Amount lnwire.MilliSatoshi
 
-	// AmountPaid is the amount that was paid for the invoice. This field
-	// will only be set if the invoice is settled.
+	// AmountPaid is the aggregate amount that lnd accepted for the
+	// invoice. For ordinary invoices it can include htlcs that are still
+	// accepted or pending settlement, even if the invoice is already
+	// settled, and a canceled invoice keeps the amount it collected. Do
+	// not credit this value alone: credit only the amounts of the
+	// relevant htlcs in state lnrpc.InvoiceHTLCState_SETTLED.
 	AmountPaid lnwire.MilliSatoshi
 
 	// CreationDate is the time the invoice was created.
@@ -1662,12 +1667,44 @@ type Invoice struct {
 	SettleDate time.Time
 
 	// State is the invoice's current state.
+	//
+	// invpkg.ContractPendingSettle means that lnd released the preimage
+	// of an ordinary invoice, but the payer can still reclaim at least
+	// one htlc on chain, so its value must not be credited yet. Once
+	// every outcome is known, the invoice becomes settled only if every
+	// released payment htlc succeeded, and canceled otherwise.
+	//
+	// invpkg.ContractSettled means that an ordinary invoice collected
+	// every released payment htlc. A later duplicate htlc can still be
+	// pending or fail while the invoice stays settled.
+	//
+	// invpkg.ContractCanceled does not mean that the preimage was never
+	// released, see PreimageReleased. Cancellation does not refund the
+	// htlcs that were already collected.
+	//
+	// AMP invoices never enter invpkg.ContractPendingSettle and keep
+	// their existing settlement semantics. lnd versions without pending
+	// settlement support report an ordinary invoice as settled as soon
+	// as its preimage is released.
 	State invpkg.ContractState
+
+	// PreimageReleased is true if lnd committed to releasing the preimage
+	// of this ordinary invoice, including when collection later failed.
+	// lnd derives it from the invoice and htlc states, not from whether
+	// it knows the preimage. It does not prove that the payer received
+	// the preimage, and false does not guarantee that the preimage is
+	// unknown elsewhere. Do not infer that the preimage stayed private
+	// from a canceled state alone, for example when refunding a
+	// counterpart payment or reusing a payment hash. It is always false
+	// for AMP invoices and for lnd versions that do not report it, even
+	// if the invoice is settled.
+	PreimageReleased bool
 
 	// IsKeysend indicates whether the invoice was a spontaneous payment.
 	IsKeysend bool
 
-	// Htlcs is the set of htlcs that the invoice was settled with.
+	// Htlcs is the set of htlcs that paid to the invoice, in any state.
+	// Check the state of each htlc before crediting its amount.
 	Htlcs []InvoiceHtlc
 
 	// AddIndex is the index at which the invoice was added.
@@ -1695,7 +1732,21 @@ type InvoiceHtlc struct {
 	// back).
 	ResolveTime time.Time
 
-	// State is the acceptance state of the hltc.
+	// State is the state of the htlc as reported by lnd. It is passed
+	// through unchanged, so callers must handle values that they do not
+	// know.
+	//
+	// For ordinary invoices, lnrpc.InvoiceHTLCState_SETTLED means that
+	// the htlc settled irrevocably, lnrpc.InvoiceHTLCState_PENDING_SETTLE
+	// means that its preimage was released but the payer can still
+	// reclaim it on chain, and lnrpc.InvoiceHTLCState_FAILED means that
+	// its preimage was released but it was not collected. CANCELED means
+	// that the htlc failed before the preimage was released.
+	//
+	// lnd versions without pending settlement support, and AMP htlcs,
+	// report SETTLED as soon as the preimage is released. Htlcs that an
+	// older lnd version settled this way keep that state after lnd is
+	// upgraded.
 	State lnrpc.InvoiceHTLCState
 
 	// CustomRecords is list of the custom tlv records.
@@ -1787,17 +1838,18 @@ func unmarshalInvoice(resp *lnrpc.Invoice) (*Invoice, error) {
 	}
 
 	invoice := &Invoice{
-		Preimage:       nil,
-		Hash:           hash,
-		Memo:           resp.Memo,
-		PaymentRequest: resp.PaymentRequest,
-		Amount:         lnwire.MilliSatoshi(resp.ValueMsat),
-		AmountPaid:     lnwire.MilliSatoshi(resp.AmtPaidMsat),
-		CreationDate:   time.Unix(resp.CreationDate, 0),
-		IsKeysend:      resp.IsKeysend,
-		Htlcs:          make([]InvoiceHtlc, len(resp.Htlcs)),
-		AddIndex:       resp.AddIndex,
-		SettleIndex:    resp.SettleIndex,
+		Preimage:         nil,
+		Hash:             hash,
+		Memo:             resp.Memo,
+		PaymentRequest:   resp.PaymentRequest,
+		Amount:           lnwire.MilliSatoshi(resp.ValueMsat),
+		AmountPaid:       lnwire.MilliSatoshi(resp.AmtPaidMsat),
+		CreationDate:     time.Unix(resp.CreationDate, 0),
+		PreimageReleased: resp.PreimageReleased,
+		IsKeysend:        resp.IsKeysend,
+		Htlcs:            make([]InvoiceHtlc, len(resp.Htlcs)),
+		AddIndex:         resp.AddIndex,
+		SettleIndex:      resp.SettleIndex,
 	}
 
 	for i, htlc := range resp.Htlcs {
@@ -1828,6 +1880,11 @@ func unmarshalInvoice(resp *lnrpc.Invoice) (*Invoice, error) {
 
 	case lnrpc.Invoice_ACCEPTED:
 		invoice.State = invpkg.ContractAccepted
+
+	// The preimage of the invoice was released, but some htlcs are not
+	// final yet, so the invoice must not be reported as settled.
+	case lnrpc.Invoice_PENDING_SETTLE:
+		invoice.State = invpkg.ContractPendingSettle
 
 	// If the invoice is settled, it also has a non-nil preimage, which we
 	// can set on our invoice.

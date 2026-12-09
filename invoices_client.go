@@ -94,12 +94,14 @@ type InvoiceUpdate struct {
 	// Invoice holds the current state of the invoice.
 	Invoice
 
-	// AmtPaid is the amount that was accepted for this invoice, in sats.
-	// This will ONLY be set if this invoice has been settled or accepted.
-	// We provide this field as if the invoice was created with a zero
-	// value, then we need to record what amount was ultimately accepted.
-	// Additionally, it's possible that the sender paid MORE that was
-	// specified in the original invoice. So we'll record that here as well.
+	// AmtPaid is the aggregate amount that lnd accepted for this invoice,
+	// in sats. It can differ from the invoice amount, for example if the
+	// invoice was created with a zero value or the sender paid more. Like
+	// Invoice.AmountPaid, it can include htlcs that are still accepted or
+	// pending settlement, even if the invoice is already settled, and a
+	// canceled invoice keeps the amount it collected. Do not credit this
+	// value alone: credit only the amounts of the relevant htlcs in state
+	// lnrpc.InvoiceHTLCState_SETTLED.
 	AmtPaid btcutil.Amount
 }
 
