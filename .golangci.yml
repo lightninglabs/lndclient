@@ -53,7 +53,9 @@ linters:
     - errname
     - exhaustive
     - exhaustruct
+    - exhaustruct_v5
     - forcetypeassert
+    - goconst
     - gomoddirectives
     - importas
     - inamedparam
@@ -61,6 +63,7 @@ linters:
     - ireturn
     - maintidx
     - mnd
+    - modernize
     - nestif
     - nilerr
     - nilnil
